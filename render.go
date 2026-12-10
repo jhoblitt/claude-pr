@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/jhoblitt/claude-pr/sessions"
 )
 
 var (
@@ -182,7 +184,7 @@ const unnamed = "(unnamed)"
 // row is one session line in the listing.
 type row struct {
 	name, uuid, cwdAbs, cfg, status string
-	prs                             []prRef
+	prs                             []sessions.PRRef
 }
 
 func (r row) displayName() string {
@@ -215,7 +217,7 @@ func pruneOpen(rows []row, statusByKey map[string]string) ([]row, []string) {
 	unknown := map[string]bool{}
 	var kept []row
 	for _, r := range rows {
-		var open []prRef
+		var open []sessions.PRRef
 		for _, p := range r.prs {
 			st := statusByKey[prKey(p)]
 			switch {
@@ -225,7 +227,7 @@ func pruneOpen(rows []row, statusByKey map[string]string) ([]row, []string) {
 				if st == "" {
 					st = "status unknown"
 				}
-				unknown[p.displayRef()+": "+st] = true
+				unknown[p.DisplayRef()+": "+st] = true
 			}
 		}
 		if len(open) > 0 {
@@ -254,57 +256,25 @@ func exitedHint(includeExited bool) string {
 // returns the process exit code: 0 on a match/normal listing, 1 when a lookup
 // or --open filter matched nothing.
 func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly bool, filter *prQuery, roots []string) int {
-	idx := transcriptIndex(roots)
-	sessions := readSessions(roots)
-	if includeExited {
-		liveSet := map[string]bool{}
-		for _, s := range sessions {
-			liveSet[s.SessionID] = true
-		}
-		for uuid := range idx {
-			if !liveSet[uuid] {
-				sessions = append(sessions, regSession{SessionID: uuid}) // Alive=false => exited
-			}
-		}
-	}
-
+	// Unreadable dirs have always been skipped silently; reporting them here
+	// would change the command's output.
+	entries, _ := sessions.List(roots, includeExited)
 	var rows []row
-	for _, s := range sessions {
-		var prs []prRef
-		name, cwd := s.Name, s.Cwd
-		tf := idx[s.SessionID]
-		if tf != "" {
-			if data, err := os.ReadFile(tf); err == nil {
-				prs = scanTracked(data)
-				if !s.Alive { // exited: registry is gone, so pull metadata from the transcript
-					name, cwd = latestCustomTitle(data), cwdFromTranscript(data)
-				} else {
-					if name == "" { // registry entries can lack the /rename title
-						name = latestCustomTitle(data)
-					}
-					if cwd == "" {
-						cwd = cwdFromTranscript(data)
-					}
-				}
-			}
-		}
-		cfg := cfgFromPath(tf)
-		if cfg == "" {
-			cfg = s.CfgDir // no transcript found; the registry knows the config dir
-		}
+	for _, e := range entries {
+		prs := e.PRs
 		if creatorOnly {
-			var only []prRef
+			var only []sessions.PRRef
 			for _, p := range prs {
-				if p.created {
+				if p.Created {
 					only = append(only, p)
 				}
 			}
 			prs = only
 		}
 		if filter != nil {
-			var matched []prRef
+			var matched []sessions.PRRef
 			for _, p := range prs {
-				if p.num == filter.num && (filter.repo == "" || p.repo == filter.repo) {
+				if p.Number == filter.num && (filter.repo == "" || p.Repo == filter.repo) {
 					matched = append(matched, p)
 				}
 			}
@@ -315,13 +285,13 @@ func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly boo
 		} else if len(prs) == 0 && !showEmpty {
 			continue
 		}
-		st := s.Status
-		if !s.Alive {
+		st := e.Status
+		if !e.Alive {
 			st = "exited"
 		} else if st == "" {
 			st = "?"
 		}
-		rows = append(rows, row{name, s.SessionID, cwd, cfg, st, prs})
+		rows = append(rows, row{e.Name, e.ID, e.Cwd, e.ConfigDir, st, prs})
 	}
 
 	sort.Slice(rows, func(i, j int) bool { return rowLess(rows[i], rows[j]) })
@@ -337,7 +307,7 @@ func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly boo
 		needGH, needGL := false, false
 		for _, r := range rows {
 			for _, p := range r.prs {
-				if p.isGitLab() {
+				if p.IsGitLab() {
 					needGL = true
 				} else {
 					needGH = true
@@ -362,10 +332,10 @@ func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly boo
 			fmt.Fprintln(os.Stderr, "claude-pr: --status needs "+cli+" on PATH; those PRs will show no status")
 		}
 		seen := map[string]bool{}
-		var todo []prRef
+		var todo []sessions.PRRef
 		for _, r := range rows {
 			for _, p := range r.prs {
-				if p.isGitLab() && !haveGL || !p.isGitLab() && !haveGH {
+				if p.IsGitLab() && !haveGL || !p.IsGitLab() && !haveGH {
 					continue // its CLI is missing; leave the status blank
 				}
 				if k := prKey(p); !seen[k] {
@@ -396,15 +366,15 @@ func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly boo
 	repos := map[string]bool{}
 	for _, r := range rows {
 		for _, p := range r.prs {
-			repos[p.repo] = true
+			repos[p.Repo] = true
 		}
 	}
 	singleRepo := len(repos) == 1
-	refText := func(p prRef) string {
+	refText := func(p sessions.PRRef) string {
 		if singleRepo {
-			return p.sigil() + strconv.Itoa(p.num)
+			return p.Sigil() + strconv.Itoa(p.Number)
 		}
-		return p.displayRef()
+		return p.DisplayRef()
 	}
 	wName, wUUID, wCwd, wRef := visWidth(unnamed), 0, 0, 0
 	for _, r := range rows {
@@ -455,18 +425,18 @@ func runListMode(creatorOnly, showStatus, showEmpty, includeExited, openOnly boo
 			if useHyperlink {
 				refStyle = cCyan + cUnderline
 			}
-			ref := link(col(refStyle, rt), p.webURL())
+			ref := link(col(refStyle, rt), p.WebURL())
 			if pad := wRef - visWidth(rt); pad > 0 {
 				ref += strings.Repeat(" ", pad)
 			}
 			line := "  " + col(cDim, conn) + " " + ref
 			if showRawURL {
-				line += "  " + col(cDim, p.webURL())
+				line += "  " + col(cDim, p.WebURL())
 			}
 			if st := statusByKey[prKey(p)]; st != "" {
 				line += "  [" + colorizePRStatus(st) + "]"
 			}
-			if p.created {
+			if p.Created {
 				line += "  " + col(cGreen, "(created)")
 			}
 			fmt.Println(line)

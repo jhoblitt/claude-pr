@@ -23,13 +23,11 @@ package main
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
-)
 
-// rePRArgURL parses a full GitHub PR URL passed as the CLI argument.
-var rePRArgURL = regexp.MustCompile(`^https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#].*)?$`)
+	"github.com/jhoblitt/claude-pr/sessions"
+)
 
 // prQuery filters the listing to sessions referencing a specific PR.
 type prQuery struct {
@@ -42,14 +40,8 @@ type prQuery struct {
 // it is the full nested project path). Numbers start at 1.
 func parsePRArg(s string) (repo string, num int, ok bool) {
 	s = strings.TrimSpace(s)
-	if m := rePRArgURL.FindStringSubmatch(s); m != nil {
-		if n, err := strconv.Atoi(m[2]); err == nil && n > 0 {
-			return m[1], n, true
-		}
-		return "", 0, false
-	}
-	if _, project, iid, ok := parseMRURL(s); ok {
-		return project, iid, true
+	if ref, ok := sessions.ParseURL(s); ok {
+		return ref.Repo, ref.Number, true
 	}
 	if len(s) > 0 && (s[0] == '#' || s[0] == '!') { // GitHub PR / GitLab MR sigil
 		s = s[1:]
@@ -225,7 +217,7 @@ func main() {
 		resumeLinks = tty && !forceURL && (wez || urlHandlerInstalled())
 	}
 
-	roots := discoverRoots()
+	roots := sessions.Roots()
 	if len(roots) == 0 {
 		fmt.Fprintln(os.Stderr, "claude-pr: no Claude Code projects/ dir found (set CLAUDE_CONFIG_DIR)")
 		os.Exit(2)

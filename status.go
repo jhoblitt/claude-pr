@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jhoblitt/claude-pr/sessions"
 )
 
 // statusTimeout bounds each `gh pr view` call so one hung network request
@@ -88,9 +90,9 @@ func fetchPRStatus(repo string, num int) string {
 }
 
 // prKey is the canonical "repo#N" key for status maps and dedup. It is an
-// internal key (always "#", never the "!" MR sigil); use displayRef for output.
-func prKey(p prRef) string {
-	return fmt.Sprintf("%s#%d", p.repo, p.num)
+// internal key (always "#", never the "!" MR sigil); use DisplayRef for output.
+func prKey(p sessions.PRRef) string {
+	return fmt.Sprintf("%s#%d", p.Repo, p.Number)
 }
 
 // cliOnPath reports whether a command is resolvable on PATH.
@@ -100,15 +102,15 @@ func cliOnPath(name string) bool {
 }
 
 // fetchStatus resolves one ref's live status via the provider's CLI.
-func fetchStatus(p prRef) string {
-	if p.isGitLab() {
+func fetchStatus(p sessions.PRRef) string {
+	if p.IsGitLab() {
 		return fetchMRStatus(p)
 	}
-	return fetchPRStatus(p.repo, p.num)
+	return fetchPRStatus(p.Repo, p.Number)
 }
 
 // fetchStatuses resolves status for each distinct PR/MR concurrently (bounded).
-func fetchStatuses(prs []prRef) map[string]string {
+func fetchStatuses(prs []sessions.PRRef) map[string]string {
 	out := map[string]string{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -116,7 +118,7 @@ func fetchStatuses(prs []prRef) map[string]string {
 	for _, p := range prs {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(p prRef) {
+		go func(p sessions.PRRef) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			s := fetchStatus(p)
