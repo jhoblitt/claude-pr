@@ -100,15 +100,6 @@ func cwdFromTranscript(data []byte) string {
 	return ""
 }
 
-// cfgFromPath returns the Claude config dir for a transcript path (the part
-// before "/projects/"), which `claude --resume` needs as CLAUDE_CONFIG_DIR.
-func cfgFromPath(transcriptPath string) string {
-	if i := strings.Index(transcriptPath, "/projects/"); i >= 0 {
-		return transcriptPath[:i]
-	}
-	return ""
-}
-
 // candidateProjectDirs lists the projects dirs to scan. CLAUDE_CONFIG_DIR, when
 // set, is authoritative — only its projects dir is scanned, matching how Claude
 // Code itself treats the var — so pointing it at a separate config (e.g. one for
@@ -149,11 +140,17 @@ func Roots() []string {
 	return roots
 }
 
-// transcriptIndex maps a session UUID to its top-level transcript path. A dir
-// under roots that exists but cannot be read is reported in the error, joined
-// with any others; the walk carries on past it.
-func transcriptIndex(roots []string) (map[string]string, error) {
-	idx := map[string]string{}
+// transcript is a session's top-level transcript file and the projects root it
+// was found under; the root's parent is the session's config dir.
+type transcript struct {
+	path, root string
+}
+
+// transcriptIndex maps a session UUID to its top-level transcript. A dir under
+// roots that exists but cannot be read is reported in the error, joined with
+// any others; the walk carries on past it.
+func transcriptIndex(roots []string) (map[string]transcript, error) {
+	idx := map[string]transcript{}
 	var errs []error
 	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
@@ -168,7 +165,7 @@ func transcriptIndex(roots []string) (map[string]string, error) {
 			}
 			uuid := strings.TrimSuffix(filepath.Base(p), ".jsonl")
 			if _, ok := idx[uuid]; !ok {
-				idx[uuid] = p
+				idx[uuid] = transcript{path: p, root: root}
 			}
 			return nil
 		})

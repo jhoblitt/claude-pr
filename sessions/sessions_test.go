@@ -104,19 +104,6 @@ func TestPidAlive(t *testing.T) {
 	}
 }
 
-func TestCfgFromPath(t *testing.T) {
-	cases := map[string]string{
-		"/home/me/.claude-personal/projects/-proj/uuid.jsonl": "/home/me/.claude-personal",
-		"/home/me/.claude/projects/-p/x.jsonl":                "/home/me/.claude",
-		"no-projects-marker":                                  "",
-	}
-	for in, want := range cases {
-		if got := cfgFromPath(in); got != want {
-			t.Errorf("cfgFromPath(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestCwdFromTranscript(t *testing.T) {
 	data := []byte(`{"type":"summary"}
 {"type":"user","cwd":"/home/me/proj","message":{}}
@@ -301,6 +288,31 @@ func TestList(t *testing.T) {
 	sort.Strings(ids)
 	if want := []string{"live-1", "live-2", "live-3"}; !reflect.DeepEqual(ids, want) {
 		t.Errorf("List(live only) IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestListConfigDirContainingProjects(t *testing.T) {
+	// The config dir's own path has a "projects" segment, as with
+	// CLAUDE_CONFIG_DIR=/home/u/projects/claude; ConfigDir must still be that
+	// dir, not the path cut at its first "/projects/".
+	cfg := filepath.Join(t.TempDir(), "projects", "claude")
+	root := filepath.Join(cfg, "projects")
+	writeFile(t, filepath.Join(cfg, "sessions", "1.json"),
+		`{"sessionId":"live-1","status":"busy","pid":`+strconv.Itoa(os.Getpid())+`}`)
+	writeFile(t, filepath.Join(root, "-work-proj", "live-1.jsonl"), fixtureTranscript)
+	writeFile(t, filepath.Join(root, "-work-proj", "gone-1.jsonl"), fixtureTranscript)
+
+	got, err := List([]string{root}, true)
+	if err != nil {
+		t.Fatalf("List error = %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("List = %+v, want live-1 and gone-1", got)
+	}
+	for _, e := range got {
+		if e.ConfigDir != cfg {
+			t.Errorf("%s ConfigDir = %q, want %q", e.ID, e.ConfigDir, cfg)
+		}
 	}
 }
 

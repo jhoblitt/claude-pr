@@ -127,9 +127,9 @@ func List(roots []string, includeExited bool) ([]Entry, error) {
 	out := make([]Entry, 0, len(ss))
 	for _, s := range ss {
 		var prs []PRRef
-		tf := idx[s.ID]
-		if tf != "" {
-			if data, err := os.ReadFile(tf); err == nil {
+		tf, ok := idx[s.ID]
+		if ok {
+			if data, err := os.ReadFile(tf.path); err == nil {
 				prs = scanTracked(data)
 				if !s.Alive { // exited: registry is gone, so pull metadata from the transcript
 					s.Name, s.Cwd = latestCustomTitle(data), cwdFromTranscript(data)
@@ -143,8 +143,8 @@ func List(roots []string, includeExited bool) ([]Entry, error) {
 				}
 			}
 		}
-		if cfg := cfgFromPath(tf); cfg != "" {
-			s.ConfigDir = cfg
+		if ok {
+			s.ConfigDir = filepath.Dir(tf.root)
 		}
 		out = append(out, Entry{Session: s, PRs: prs})
 	}
@@ -158,12 +158,12 @@ func List(roots []string, includeExited bool) ([]Entry, error) {
 // dir that might have held it.
 func Tracked(roots []string, sessionID string) ([]PRRef, error) {
 	idx, idxErr := transcriptIndex(roots)
-	tf := idx[sessionID]
-	if tf == "" {
+	tf, ok := idx[sessionID]
+	if !ok {
 		notFound := fmt.Errorf("sessions: no transcript for session %q: %w", sessionID, fs.ErrNotExist)
 		return nil, errors.Join(notFound, idxErr)
 	}
-	data, err := os.ReadFile(tf)
+	data, err := os.ReadFile(tf.path)
 	if err != nil {
 		return nil, err
 	}
