@@ -1,9 +1,10 @@
 package main
 
 import (
-	"os"
 	"strings"
 	"testing"
+
+	"github.com/jhoblitt/claude-pr/sessions"
 )
 
 func TestParsePRArg(t *testing.T) {
@@ -42,74 +43,6 @@ func TestParsePRArg(t *testing.T) {
 	}
 }
 
-func TestCandidateProjectDirs(t *testing.T) {
-	// CLAUDE_CONFIG_DIR set => authoritative, only its projects dir.
-	got := candidateProjectDirs("/cfg/enterprise", "/home/me")
-	if len(got) != 1 || got[0] != "/cfg/enterprise/projects" {
-		t.Errorf("cfg set: got %v, want [/cfg/enterprise/projects]", got)
-	}
-	// Unset => Claude Code's documented default, ~/.claude only.
-	got = candidateProjectDirs("", "/home/me")
-	if len(got) != 1 || got[0] != "/home/me/.claude/projects" {
-		t.Errorf("cfg unset: got %v, want [/home/me/.claude/projects]", got)
-	}
-	// Neither set => nothing (no home => no default).
-	if got := candidateProjectDirs("", ""); got != nil {
-		t.Errorf("no cfg, no home: got %v, want nil", got)
-	}
-}
-
-func TestScanTrackedPreservesURL(t *testing.T) {
-	mrURL := "https://gitlab.example.com/group/subgroup/project/-/merge_requests/437"
-	data := []byte(`{"type":"pr-link","prNumber":437,"prRepository":"group/subgroup/project","prUrl":"` + mrURL + `"}`)
-	refs := scanTracked(data)
-	if len(refs) != 1 {
-		t.Fatalf("got %d refs, want 1", len(refs))
-	}
-	r := refs[0]
-	if r.repo != "group/subgroup/project" || r.num != 437 {
-		t.Errorf("repo/num = %q/%d, want group/subgroup/project/437", r.repo, r.num)
-	}
-	if r.url != mrURL {
-		t.Errorf("url = %q, want %q", r.url, mrURL)
-	}
-	if got := r.webURL(); got != mrURL {
-		t.Errorf("webURL() = %q, want the stored MR URL", got)
-	}
-}
-
-func TestParseMRURL(t *testing.T) {
-	host, project, iid, ok := parseMRURL("https://gl.example.com/group/sub/proj/-/merge_requests/42")
-	if !ok || host != "gl.example.com" || project != "group/sub/proj" || iid != 42 {
-		t.Errorf("parseMRURL nested = (%q,%q,%d,%v), want (gl.example.com, group/sub/proj, 42, true)", host, project, iid, ok)
-	}
-	// trailing /diffs and query are tolerated
-	if _, _, iid, ok := parseMRURL("https://h/o/r/-/merge_requests/7/diffs?x=1"); !ok || iid != 7 {
-		t.Errorf("parseMRURL trailing = (%d,%v), want (7,true)", iid, ok)
-	}
-	for _, bad := range []string{
-		"https://github.com/o/r/pull/5",    // GitHub PR, not MR
-		"https://h/o/r/-/merge_requests/0", // iid must be positive
-		"https://h/o/r/-/issues/5",         // not an MR path
-		"not a url",
-	} {
-		if _, _, _, ok := parseMRURL(bad); ok {
-			t.Errorf("parseMRURL(%q) ok=true, want false", bad)
-		}
-	}
-}
-
-func TestPRRefProvider(t *testing.T) {
-	mr := prRef{repo: "grp/sub/proj", num: 5, url: "https://gl.example.com/grp/sub/proj/-/merge_requests/5"}
-	if !mr.isGitLab() || mr.sigil() != "!" || mr.displayRef() != "grp/sub/proj!5" {
-		t.Errorf("GitLab ref: isGitLab=%v sigil=%q displayRef=%q", mr.isGitLab(), mr.sigil(), mr.displayRef())
-	}
-	pr := prRef{repo: "o/r", num: 9, url: "https://github.com/o/r/pull/9"}
-	if pr.isGitLab() || pr.sigil() != "#" || pr.displayRef() != "o/r#9" {
-		t.Errorf("GitHub ref: isGitLab=%v sigil=%q displayRef=%q", pr.isGitLab(), pr.sigil(), pr.displayRef())
-	}
-}
-
 func TestFormatGitLabMR(t *testing.T) {
 	cases := map[string]string{
 		`{"state":"opened","draft":true,"pipeline":{"status":"success"}}`:           "OPEN draft ✓",
@@ -131,30 +64,6 @@ func TestFormatGitLabMR(t *testing.T) {
 	// head_pipeline takes precedence over the deprecated pipeline field.
 	if got := formatGitLabMR([]byte(`{"state":"opened","head_pipeline":{"status":"success"},"pipeline":{"status":"failed"}}`)); got != "OPEN ✓" {
 		t.Errorf("head_pipeline precedence = %q, want OPEN ✓", got)
-	}
-}
-
-func TestPRWebURL(t *testing.T) {
-	// A stored URL (GitLab MR) is used verbatim.
-	mr := prRef{repo: "grp/sub/proj", num: 5, url: "https://gl.example.com/grp/sub/proj/-/merge_requests/5"}
-	if got := mr.webURL(); got != mr.url {
-		t.Errorf("webURL() = %q, want stored %q", got, mr.url)
-	}
-	// No stored URL => github.com fallback reconstruction.
-	legacy := prRef{repo: "o/r", num: 9}
-	if got, want := legacy.webURL(), "https://github.com/o/r/pull/9"; got != want {
-		t.Errorf("webURL() fallback = %q, want %q", got, want)
-	}
-}
-
-func TestPidAlive(t *testing.T) {
-	if !pidAlive(os.Getpid()) {
-		t.Error("pidAlive(self) = false, want true")
-	}
-	for _, pid := range []int{0, -1} {
-		if pidAlive(pid) {
-			t.Errorf("pidAlive(%d) = true, want false", pid)
-		}
 	}
 }
 
@@ -191,12 +100,12 @@ func TestRowLess(t *testing.T) {
 }
 
 func TestPruneOpen(t *testing.T) {
-	open := prRef{repo: "o/r", num: 1}
-	merged := prRef{repo: "o/r", num: 2}
-	failed := prRef{repo: "o/r", num: 3}
+	open := sessions.PRRef{Repo: "o/r", Number: 1}
+	merged := sessions.PRRef{Repo: "o/r", Number: 2}
+	failed := sessions.PRRef{Repo: "o/r", Number: 3}
 	rows := []row{
-		{name: "mixed", prs: []prRef{open, merged, failed}},
-		{name: "allmerged", prs: []prRef{merged}},
+		{name: "mixed", prs: []sessions.PRRef{open, merged, failed}},
+		{name: "allmerged", prs: []sessions.PRRef{merged}},
 	}
 	status := map[string]string{
 		"o/r#1": "OPEN draft ✓5",
@@ -207,7 +116,7 @@ func TestPruneOpen(t *testing.T) {
 	if len(kept) != 1 || kept[0].name != "mixed" {
 		t.Fatalf("pruneOpen kept = %+v, want only the mixed row", kept)
 	}
-	if len(kept[0].prs) != 1 || kept[0].prs[0].num != 1 {
+	if len(kept[0].prs) != 1 || kept[0].prs[0].Number != 1 {
 		t.Errorf("kept prs = %+v, want only o/r#1", kept[0].prs)
 	}
 	if len(unknown) != 1 || unknown[0] != "o/r#3: status? HTTP 401" {
@@ -245,19 +154,6 @@ func TestPctEncode(t *testing.T) {
 	}
 }
 
-func TestCfgFromPath(t *testing.T) {
-	cases := map[string]string{
-		"/home/me/.claude-personal/projects/-proj/uuid.jsonl": "/home/me/.claude-personal",
-		"/home/me/.claude/projects/-p/x.jsonl":                "/home/me/.claude",
-		"no-projects-marker":                                  "",
-	}
-	for in, want := range cases {
-		if got := cfgFromPath(in); got != want {
-			t.Errorf("cfgFromPath(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestUUIDDisp(t *testing.T) {
 	full := "8ffe82dd-303a-49c4-93a0-2b3b32624006"
 	shortUUID = false
@@ -289,56 +185,6 @@ func TestStatusRankOrdering(t *testing.T) {
 		if statusRank(order[i-1]) >= statusRank(order[i]) {
 			t.Errorf("rank(%q)=%d should be < rank(%q)=%d",
 				order[i-1], statusRank(order[i-1]), order[i], statusRank(order[i]))
-		}
-	}
-}
-
-func TestCwdFromTranscript(t *testing.T) {
-	data := []byte(`{"type":"summary"}
-{"type":"user","cwd":"/home/me/proj","message":{}}
-`)
-	if got := cwdFromTranscript(data); got != "/home/me/proj" {
-		t.Errorf("cwdFromTranscript = %q, want /home/me/proj", got)
-	}
-	if got := cwdFromTranscript([]byte(`{"type":"x"}`)); got != "" {
-		t.Errorf("cwdFromTranscript(none) = %q, want empty", got)
-	}
-}
-
-func TestLatestCustomTitle(t *testing.T) {
-	data := []byte(`{"type":"custom-title","customTitle":"first"}
-{"type":"other"}
-{"type":"custom-title","customTitle":"second"}
-`)
-	if got := latestCustomTitle(data); got != "second" {
-		t.Errorf("latestCustomTitle = %q, want second", got)
-	}
-	if got := latestCustomTitle([]byte(`{"type":"x"}`)); got != "" {
-		t.Errorf("latestCustomTitle(none) = %q, want empty", got)
-	}
-}
-
-func TestReCreateCommandPosition(t *testing.T) {
-	match := []string{
-		"gh pr create --repo x",
-		"cd /tmp\ngh pr create --draft",
-		"foo && gh pr create",
-		"BODY=$(mktemp); gh pr create",
-	}
-	noMatch := []string{
-		"echo gh pr create",
-		`echo "calls gh pr create here"`,
-		"gh pr edit 1",
-		"gh pr created",
-	}
-	for _, s := range match {
-		if !reCreate.MatchString(s) {
-			t.Errorf("reCreate should match %q", s)
-		}
-	}
-	for _, s := range noMatch {
-		if reCreate.MatchString(s) {
-			t.Errorf("reCreate should NOT match %q", s)
 		}
 	}
 }

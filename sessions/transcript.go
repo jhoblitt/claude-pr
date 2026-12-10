@@ -1,9 +1,10 @@
-package main
+package sessions
 
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -99,15 +100,6 @@ func cwdFromTranscript(data []byte) string {
 	return ""
 }
 
-// cfgFromPath returns the Claude config dir for a transcript path (the part
-// before "/projects/"), which `claude --resume` needs as CLAUDE_CONFIG_DIR.
-func cfgFromPath(transcriptPath string) string {
-	if i := strings.Index(transcriptPath, "/projects/"); i >= 0 {
-		return transcriptPath[:i]
-	}
-	return ""
-}
-
 // candidateProjectDirs lists the projects dirs to scan. CLAUDE_CONFIG_DIR, when
 // set, is authoritative — only its projects dir is scanned, matching how Claude
 // Code itself treats the var — so pointing it at a separate config (e.g. one for
@@ -124,7 +116,11 @@ func candidateProjectDirs(cfgDir, home string) []string {
 	return []string{filepath.Join(home, ".claude", "projects")}
 }
 
-func discoverRoots() []string {
+// Roots returns the Claude Code projects dirs to scan, as absolute paths:
+// $CLAUDE_CONFIG_DIR/projects when CLAUDE_CONFIG_DIR is set (and only that, as
+// Claude Code itself treats the variable), else ~/.claude/projects. A dir that
+// does not exist is left out, so the result may be empty.
+func Roots() []string {
 	home, _ := os.UserHomeDir()
 	seen := map[string]bool{}
 	var roots []string
@@ -144,45 +140,43 @@ func discoverRoots() []string {
 	return roots
 }
 
-// transcriptIndex maps a session UUID to its top-level transcript path.
-func transcriptIndex(roots []string) map[string]string {
-	idx := map[string]string{}
+// transcript is a session's top-level transcript file and the projects root it
+// was found under; the root's parent is the session's config dir.
+type transcript struct {
+	path, root string
+}
+
+// transcriptIndex maps a session UUID to its top-level transcript. A dir under
+// roots that exists but cannot be read is reported in the error, joined with
+// any others; the walk carries on past it.
+func transcriptIndex(roots []string) (map[string]transcript, error) {
+	idx := map[string]transcript{}
+	var errs []error
 	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") || strings.Contains(p, "/subagents/") {
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					errs = append(errs, err)
+				}
+				return nil
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".jsonl") || strings.Contains(p, "/subagents/") {
 				return nil
 			}
 			uuid := strings.TrimSuffix(filepath.Base(p), ".jsonl")
 			if _, ok := idx[uuid]; !ok {
-				idx[uuid] = p
+				idx[uuid] = transcript{path: p, root: root}
 			}
 			return nil
 		})
 	}
-	return idx
-}
-
-type prRef struct {
-	repo    string
-	num     int
-	created bool
-	url     string // the web URL Claude Code recorded (empty for legacy/created-only refs)
-}
-
-// webURL is the PR/MR web address: the URL Claude Code recorded (which for a
-// GitLab MR is the correct /-/merge_requests/ link on its host), falling back to
-// a github.com/<repo>/pull/<n> reconstruction only when none was stored.
-func (p prRef) webURL() string {
-	if p.url != "" {
-		return p.url
-	}
-	return fmt.Sprintf("https://github.com/%s/pull/%d", p.repo, p.num)
+	return idx, errors.Join(errs...)
 }
 
 // scanTracked returns the PRs a session references via "pr-link" records (its
 // tracked set), unioned with PRs it created (a bare PR-URL line emitted by one
 // of its `gh pr create` calls), with created ones flagged.
-func scanTracked(data []byte) []prRef {
+func scanTracked(data []byte) []PRRef {
 	cmdByID := map[string]string{}
 	type res struct{ tuid, txt string }
 	var results []res
@@ -239,7 +233,7 @@ func scanTracked(data []byte) []prRef {
 	for k := range createdURL {
 		keys[k] = true
 	}
-	refs := make([]prRef, 0, len(keys))
+	refs := make([]PRRef, 0, len(keys))
 	for k := range keys {
 		i := strings.LastIndex(k, "#")
 		num, _ := strconv.Atoi(k[i+1:])
@@ -248,13 +242,13 @@ func scanTracked(data []byte) []prRef {
 			url = createdURL[k]
 		}
 		_, isCreated := createdURL[k]
-		refs = append(refs, prRef{repo: k[:i], num: num, created: isCreated, url: url})
+		refs = append(refs, PRRef{Repo: k[:i], Number: num, Created: isCreated, URL: url})
 	}
 	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].repo != refs[j].repo {
-			return refs[i].repo < refs[j].repo
+		if refs[i].Repo != refs[j].Repo {
+			return refs[i].Repo < refs[j].Repo
 		}
-		return refs[i].num < refs[j].num
+		return refs[i].Number < refs[j].Number
 	})
 	return refs
 }
