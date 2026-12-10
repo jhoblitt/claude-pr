@@ -1,7 +1,11 @@
 package sessions
 
 import (
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -156,6 +160,52 @@ func TestReCreateCommandPosition(t *testing.T) {
 	for _, s := range noMatch {
 		if reCreate.MatchString(s) {
 			t.Errorf("reCreate should NOT match %q", s)
+		}
+	}
+}
+
+// writeFile creates path, and any missing parent dirs, holding data.
+func writeFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fixtureTranscript is a session that was renamed, tracks o/r#7, and created
+// o/r#9 with gh pr create.
+const fixtureTranscript = `{"type":"custom-title","customTitle":"fixer"}
+{"type":"user","cwd":"/work/proj","message":{"content":"hi"}}
+{"type":"pr-link","prNumber":7,"prRepository":"o/r","prUrl":"https://github.com/o/r/pull/7"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"tu1","input":{"command":"gh pr create --fill"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"https://github.com/o/r/pull/9\n"}]}}
+`
+
+var fixturePRs = []PRRef{
+	{Repo: "o/r", Number: 7, URL: "https://github.com/o/r/pull/7"},
+	{Repo: "o/r", Number: 9, Created: true, URL: "https://github.com/o/r/pull/9"},
+}
+
+func TestTracked(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "projects")
+	writeFile(t, filepath.Join(root, "-work-proj", "sid-1.jsonl"), fixtureTranscript)
+	// A subagent transcript is not the session's own.
+	writeFile(t, filepath.Join(root, "-work-proj", "sid-1", "subagents", "sid-2.jsonl"), fixtureTranscript)
+
+	got, err := Tracked([]string{root}, "sid-1")
+	if err != nil {
+		t.Fatalf("Tracked(sid-1) error = %v", err)
+	}
+	if !reflect.DeepEqual(got, fixturePRs) {
+		t.Errorf("Tracked(sid-1) = %+v, want %+v", got, fixturePRs)
+	}
+
+	for _, id := range []string{"sid-2", "missing"} {
+		if _, err := Tracked([]string{root}, id); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Tracked(%s) error = %v, want fs.ErrNotExist", id, err)
 		}
 	}
 }

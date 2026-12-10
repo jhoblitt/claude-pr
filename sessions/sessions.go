@@ -7,6 +7,7 @@ package sessions
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -148,4 +149,23 @@ func List(roots []string, includeExited bool) ([]Entry, error) {
 		out = append(out, Entry{Session: s, PRs: prs})
 	}
 	return out, errors.Join(liveErr, idxErr)
+}
+
+// Tracked returns the PRs the session sessionID tracks, live or exited, as List
+// reports them in Entry.PRs. Each call walks every root to find the transcript,
+// so to cover many sessions use List. When no transcript for the session exists
+// under roots, the error matches fs.ErrNotExist, joined with any unreadable
+// dir that might have held it.
+func Tracked(roots []string, sessionID string) ([]PRRef, error) {
+	idx, idxErr := transcriptIndex(roots)
+	tf := idx[sessionID]
+	if tf == "" {
+		notFound := fmt.Errorf("sessions: no transcript for session %q: %w", sessionID, fs.ErrNotExist)
+		return nil, errors.Join(notFound, idxErr)
+	}
+	data, err := os.ReadFile(tf)
+	if err != nil {
+		return nil, err
+	}
+	return scanTracked(data), nil
 }
