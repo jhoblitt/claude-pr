@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -206,6 +209,183 @@ func TestTracked(t *testing.T) {
 	for _, id := range []string{"sid-2", "missing"} {
 		if _, err := Tracked([]string{root}, id); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Tracked(%s) error = %v, want fs.ErrNotExist", id, err)
+		}
+	}
+}
+
+// fixtureConfig lays out a config dir and returns it and its projects root.
+// Registered under this test's pid are live-1 (unnamed, with a cwd), live-2
+// (named, without a cwd) and live-3 (with no transcript); transcripts exist for
+// live-1, live-2 and the exited gone-1. The registry also holds a duplicate of
+// live-1, an entry for a dead pid, and files that are not session entries.
+func fixtureConfig(t *testing.T) (cfg, root string) {
+	t.Helper()
+	cfg = t.TempDir()
+	root = filepath.Join(cfg, "projects")
+	reg := filepath.Join(cfg, "sessions")
+	pid := strconv.Itoa(os.Getpid())
+	live1 := `{"sessionId":"live-1","status":"busy","cwd":"/reg/cwd","pid":` + pid + `}`
+	writeFile(t, filepath.Join(reg, "1.json"), live1)
+	writeFile(t, filepath.Join(reg, "2.json"), live1)
+	writeFile(t, filepath.Join(reg, "3.json"), `{"sessionId":"dead-1","status":"idle","pid":0}`)
+	writeFile(t, filepath.Join(reg, "4.json"), `{"status":"idle","pid":`+pid+`}`)
+	writeFile(t, filepath.Join(reg, "5.json"), `not json`)
+	writeFile(t, filepath.Join(reg, "notes.txt"), live1)
+	writeFile(t, filepath.Join(reg, "6.json"), `{"sessionId":"live-2","name":"reg-name","status":"idle","pid":`+pid+`}`)
+	writeFile(t, filepath.Join(reg, "7.json"), `{"sessionId":"live-3","status":"waiting","cwd":"/reg/three","pid":`+pid+`}`)
+	for _, id := range []string{"live-1", "live-2", "gone-1"} {
+		writeFile(t, filepath.Join(root, "-work-proj", id+".jsonl"), fixtureTranscript)
+	}
+	return cfg, root
+}
+
+func TestLive(t *testing.T) {
+	cfg, root := fixtureConfig(t)
+	got, err := Live([]string{root, root})
+	if err != nil {
+		t.Fatalf("Live error = %v", err)
+	}
+	sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
+	pid := os.Getpid()
+	want := []Session{
+		{ID: "live-1", Status: "busy", Cwd: "/reg/cwd", ConfigDir: cfg, PID: pid, Alive: true},
+		{ID: "live-2", Name: "reg-name", Status: "idle", ConfigDir: cfg, PID: pid, Alive: true},
+		{ID: "live-3", Status: "waiting", Cwd: "/reg/three", ConfigDir: cfg, PID: pid, Alive: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Live = %+v, want %+v", got, want)
+	}
+}
+
+func TestList(t *testing.T) {
+	cfg, root := fixtureConfig(t)
+	pid := os.Getpid()
+
+	got, err := List([]string{root}, true)
+	if err != nil {
+		t.Fatalf("List(exited) error = %v", err)
+	}
+	sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
+	want := []Entry{
+		{ // exited: name and cwd come from the transcript
+			Session: Session{ID: "gone-1", Name: "fixer", Cwd: "/work/proj", ConfigDir: cfg},
+			PRs:     fixturePRs,
+		},
+		{ // live: the transcript fills the name the registry lacks
+			Session: Session{ID: "live-1", Name: "fixer", Status: "busy", Cwd: "/reg/cwd",
+				ConfigDir: cfg, PID: pid, Alive: true},
+			PRs: fixturePRs,
+		},
+		{ // live: the transcript fills the cwd the registry lacks
+			Session: Session{ID: "live-2", Name: "reg-name", Status: "idle", Cwd: "/work/proj",
+				ConfigDir: cfg, PID: pid, Alive: true},
+			PRs: fixturePRs,
+		},
+		{ // live without a transcript: registry metadata only, no PRs
+			Session: Session{ID: "live-3", Status: "waiting", Cwd: "/reg/three",
+				ConfigDir: cfg, PID: pid, Alive: true},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("List(exited) = %+v, want %+v", got, want)
+	}
+
+	got, err = List([]string{root}, false)
+	if err != nil {
+		t.Fatalf("List(live only) error = %v", err)
+	}
+	var ids []string
+	for _, e := range got {
+		ids = append(ids, e.ID)
+	}
+	sort.Strings(ids)
+	if want := []string{"live-1", "live-2", "live-3"}; !reflect.DeepEqual(ids, want) {
+		t.Errorf("List(live only) IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestListErrors(t *testing.T) {
+	// A config with no sessions/ registry has no live sessions; that is not an error.
+	root := filepath.Join(t.TempDir(), "projects")
+	writeFile(t, filepath.Join(root, "-p", "gone-1.jsonl"), fixtureTranscript)
+	if got, err := List([]string{root}, true); err != nil || len(got) != 1 {
+		t.Errorf("List without a registry = (%d entries, %v), want (1, nil)", len(got), err)
+	}
+
+	// A registry that cannot be read is reported, with what could be read.
+	cfg := t.TempDir()
+	root = filepath.Join(cfg, "projects")
+	writeFile(t, filepath.Join(cfg, "sessions"), "a file, not a dir")
+	writeFile(t, filepath.Join(root, "-p", "gone-1.jsonl"), fixtureTranscript)
+	if _, err := Live([]string{root}); err == nil {
+		t.Error("Live with an unreadable registry: error = nil, want one")
+	}
+	if got, err := List([]string{root}, true); err == nil || len(got) != 1 {
+		t.Errorf("List with an unreadable registry = (%d entries, %v), want (1, an error)", len(got), err)
+	}
+
+	// So is a projects subdir that cannot be read; root ignores permissions.
+	if os.Geteuid() == 0 {
+		return
+	}
+	locked := filepath.Join(root, "-locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if _, err := List([]string{root}, true); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("List with an unreadable projects subdir: error = %v, want fs.ErrPermission", err)
+	}
+}
+
+func TestRoots(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	if got := Roots(); len(got) != 0 {
+		t.Errorf("Roots() without a projects dir = %v, want none", got)
+	}
+	root := filepath.Join(cfg, "projects")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := Roots(); len(got) != 1 || got[0] != root {
+		t.Errorf("Roots() = %v, want [%s]", got, root)
+	}
+}
+
+func TestParseURL(t *testing.T) {
+	type want struct {
+		repo   string
+		num    int
+		ok     bool
+		gitlab bool
+	}
+	cases := map[string]want{
+		"https://github.com/rook/rook/pull/17801":                                {"rook/rook", 17801, true, false},
+		"  https://github.com/o/r/pull/5/files  ":                                {"o/r", 5, true, false},
+		"https://gitlab.example.com/group/subgroup/project/-/merge_requests/437": {"group/subgroup/project", 437, true, true},
+		"https://github.com/o/r/pull/0":                                          {"", 0, false, false},
+		"https://gl.example.com/o/r/-/merge_requests/0":                          {"", 0, false, false},
+		"https://gitlab.com/o/r/pull/5":                                          {"", 0, false, false},
+		"https://github.example.com/o/r/pull/5":                                  {"", 0, false, false},
+		"1234":                                                                   {"", 0, false, false},
+		"#1234":                                                                  {"", 0, false, false},
+	}
+	for in, w := range cases {
+		ref, ok := ParseURL(in)
+		if ref.Repo != w.repo || ref.Number != w.num || ok != w.ok || ref.IsGitLab() != w.gitlab {
+			t.Errorf("ParseURL(%q) = (%+v, %v), want repo %q, number %d, ok %v, IsGitLab %v",
+				in, ref, ok, w.repo, w.num, w.ok, w.gitlab)
+		}
+		wantURL := ""
+		if w.ok {
+			wantURL = strings.TrimSpace(in)
+		}
+		if ref.URL != wantURL {
+			t.Errorf("ParseURL(%q).URL = %q, want %q", in, ref.URL, wantURL)
 		}
 	}
 }
