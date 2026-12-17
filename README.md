@@ -216,6 +216,15 @@ cd claude-pr
 go build -o ~/bin/claude-pr .
 ```
 
+## Releases
+
+Every push to `main` is a release candidate: semantic-release reads the
+[Conventional Commits](https://www.conventionalcommits.org) since the last tag
+and tags the next version — `fix:` or `perf:` a patch, `feat:` or a breaking
+change a minor while on 0.x — then goreleaser publishes the binaries for that
+tag. Other types (`docs:`, `ci:`, `chore:`, …) release nothing. commitlint
+checks every pull request's commit messages.
+
 ## How it works
 
 `claude-pr` reads Claude Code's session transcripts under `$CLAUDE_CONFIG_DIR`

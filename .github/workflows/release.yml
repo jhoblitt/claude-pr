@@ -1,41 +1,131 @@
 name: release
 
+# Every push to main runs the CI suite, then semantic-release cuts the next
+# version from the conventional commits since the last tag (.releaserc.yml)
+# and pushes the tag, and goreleaser publishes the GitHub release for that tag
+# (.goreleaser.yaml). goreleaser runs here rather than on a tag push because a
+# tag pushed with GITHUB_TOKEN triggers no workflow.
+
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
 
 permissions:
-  contents: write
+  contents: read
+
+# Serialized on a constant group and never cancelled mid-run: two runs would
+# race to compute the same next version from the same baseline tag. A group
+# holds one pending run, so a third push cancels the queued second; nothing is
+# lost, since the next run releases every commit since the last tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  goreleaser:
-    name: goreleaser
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  semantic-release:
+    needs: ci
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Forks must not publish under the upstream name.
+    if: github.repository == 'jhoblitt/claude-pr'
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+          persist-credentials: false
+
+      # semantic-release 26 requires Node >= 26.13; bump this with it.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Pinned through npx so the repository carries no package.json or
+      # lockfile. Dependabot cannot see pins inside a run block, so bump these
+      # by hand. With no lockfile, npm_config_before stands in for one: npm
+      # resolves every transitive dependency to what was published before that
+      # date, so a version published since cannot reach this step's
+      # write-scoped token. Move the date with every bump, or the new pins do
+      # not resolve. With install scripts off, nothing runs at install time.
+      - name: Run semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          npm_config_before: "2026-12-16"
+          npm_config_ignore_scripts: "true"
+        run: |
+          npx --yes \
+            --package semantic-release@25.0.9 \
+            --package @semantic-release/commit-analyzer@13.0.1 \
+            --package conventional-changelog-conventionalcommits@10.4.1 \
+            semantic-release
+
+      # The tag at HEAD goes on to goreleaser unless it already has a published
+      # release, whose archives are never rebuilt. A re-run therefore publishes
+      # a tag an earlier attempt pushed but never released. Runs even when
+      # semantic-release failed after pushing.
+      - name: Read the release tag
+        id: tag
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*')
+          if [ -n "$tag" ]; then
+            git ls-remote --exit-code --tags origin "refs/tags/$tag"
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              tag=""
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  goreleaser:
+    needs: semantic-release
+    # Without a status function a failed semantic-release job would skip this
+    # one, even when it had already pushed the tag.
+    if: ${{ !cancelled() && needs.semantic-release.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.semantic-release.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The Go version ci.yml tests with, so the release builds with what the
+      # ci job ahead of it tested.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
-      # A tag can be pushed onto any commit, bypassing branch protection. Only
-      # release commits that are already on main (and thus went through PR CI).
-      - name: Require the tag to be on main
+
+      # go build stamps the module version from the tag, which is what
+      # `go install …@latest` users see. Prove the tag is one Go accepts as
+      # this module's version before publishing it.
+      - name: Assert Go stamps the tag as the module version
         run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main; refusing to publish"
-            exit 1
-          fi
-      # Re-run the build/test gates against the exact tagged tree, so a release
-      # can never ship code that does not build or pass tests.
-      - name: Build and test gates
-        run: |
-          go build ./...
-          go vet ./...
-          go test -race ./...
-      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+          go build -o "$RUNNER_TEMP/claude-pr" .
+          stamped=$(go version -m "$RUNNER_TEMP/claude-pr" | awk '$1 == "mod" { print $3 }')
+          [ "$stamped" = "$TAG" ] || { echo "binary stamped '$stamped', want '$TAG'"; exit 1; }
+
+      # Same pinned version as ci.yml's goreleaser check. Dependabot bumps only
+      # the action, not this input, so bump it by hand.
+      - name: goreleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: "v2.17.0"
