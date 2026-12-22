@@ -5,22 +5,20 @@ import (
 	"runtime/debug"
 )
 
-// version is injected into release binaries via `-ldflags "-X main.version=<tag>"`
-// (see the release workflow). For `go install`/`go build` it stays empty and
-// versionString falls back to the module version or the VCS revision.
-var version = ""
-
-// versionString reports the build version: the injected release tag if present,
-// else the module version from the build info, else a devel string built from
-// the VCS revision (suffixed -dirty when the tree had uncommitted changes).
+// versionString reports the version the toolchain stamped into the binary.
 func versionString() string {
-	if version != "" {
-		return version
-	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "unknown"
 	}
+	return versionFrom(info)
+}
+
+// versionFrom renders a build's version: the module version when the toolchain
+// stamped one, else a devel string built from the VCS revision (suffixed -dirty
+// when the tree had uncommitted changes). go build stamps the tag of a tagged
+// commit, so release archives and go install report the same version.
+func versionFrom(info *debug.BuildInfo) string {
 	if v := info.Main.Version; v != "" && v != "(devel)" {
 		return v
 	}
